@@ -2,7 +2,7 @@
 
 A **zero-dependency, 100% drop-in replacement for Delphi's `TStringList`** (`TGPUStringList = class(TStringList)`) that accelerates `IndexOf`, `IndexOfName`, `ContainsSubStr`, and full-text substring searches (`FindAll`) using a headless **OpenGL 4.3 Compute Shader (SSBO)**.
       
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Yutani-GPUInfo)    
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/GPGPU-StringList)    
     
 <img width="978" height="652" alt="Unbenannt" src="https://github.com/user-attachments/assets/e10fe7a2-c105-40ff-aec8-b40be2dc0a5c" />
     
