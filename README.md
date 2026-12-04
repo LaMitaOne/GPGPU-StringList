@@ -19,7 +19,8 @@ A **zero-dependency, 100% drop-in replacement for Delphi's `TStringList`** (`TGP
 - **Deterministic First-Match `IndexOf`:** Uses GLSL `atomicMin` on the result index SSBO so `IndexOf(S)` is guaranteed to return the exact lowest (first) matching index — 100% identical to `TStringList.IndexOf(S)`.
 - **Arbitrary String & Query Lengths:** Strings are packed into a contiguous 4-byte-aligned character SSBO paired with an `(offset, length)` descriptor SSBO, and search queries are uploaded via a dedicated query SSBO (no fixed 16- or 48-character truncation!).
 - **Zero External Dependencies:** Pure Delphi RTL (`Winapi.Windows`, `Winapi.OpenGL`, `Winapi.OpenGLext`, `System.Classes`, `System.SysUtils`) — no VCL/FMX coupling in `uGPUStringList.pas`, no external DLLs, and no runtime shader compiler required.
-
+- **Full UTF-8 & Unicode Support:** Encodes strings and search queries as UTF-8 bytes directly inside the SSBO — supporting German umlauts (`ä, ö, ü, ß`), currency symbols (`€`), accents, Cyrillic, Asian scripts, and emojis with both case-sensitive and case-insensitive matching (`108×` faster substring search on UTF-8 text).
+      
 ---
 
 ## ⚡ Real-World Benchmark (1,000,000 Strings)
@@ -80,6 +81,14 @@ end;
 - **`Demo_FMX/`** — Ready-to-compile FireMonkey benchmark application comparing `TStringList` vs. `TGPUStringList` on 1,000,000 entries with live result verification.
 
 ---
+    
+## Changelog    
+    
+### v1.1.0     
+- **Full UTF-8 / Unicode Support:** Replaced ASCII truncation with lossless UTF-8 encoding (`äöüß`, `€`, accents, Cyrillic, emojis) for both case-sensitive and case-insensitive (`AnsiUpperCase`) GPU searches.     
+- **Deterministic `FindAll` Order:** Sorted returned hit indices in ascending order to match standard CPU loop behavior.    
+- **1 GB SSBO Safety Guard:** Added automatic CPU fallback when total UTF-8 buffer size exceeds 1 GB.    
+       
 
 ## 🔗 Related GPGPU Delphi Projects
 
