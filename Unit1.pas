@@ -1,4 +1,4 @@
-unit Unit1;
+﻿unit Unit1;
 
 interface
 
@@ -41,7 +41,7 @@ begin
   BuildUI;
   PopulateLists;
   LogLine('Ready. GPU threshold = ' + IntToStr(FList.GPUThreshold));
-  LogLine('GPU ready: ' + BoolToStr(FList.GPUReady, True));
+  LogLine('GPU mode: Lazy (auto-init on first query >= ' + IntToStr(FList.GPUThreshold) + ')');
 end;
 
 procedure TForm1.BuildUI;
@@ -69,7 +69,8 @@ begin
   FEditSearch.Position.X := 12;
   FEditSearch.Position.Y := 6;
   FEditSearch.Width := 300;
-  FEditSearch.Text := 'Customer record #500000 - product SKU-500000';
+  FEditSearch.Text :=
+    'Kunde #500000 – Müller & Söhne – Artikel SKU-500000 (199,99 €)';
 
   FChkCase := TCheckBox.Create(Self);
   FChkCase.Parent := TopBar;
@@ -114,7 +115,8 @@ begin
 
   for I := 0 to 999999 do
   begin
-    S := Format('Customer record #%d - product SKU-%6d', [I, I]);
+    S := Format('Kunde #%d – Müller & Söhne – Artikel SKU-%6d (199,99 €)',
+      [I, I]);
     FList.Add(S);
     FBaseList.Add(S);
   end;
@@ -197,7 +199,9 @@ begin
     end
     else
     begin
-      if Pos(UpperCase(S), UpperCase(FBaseList[I])) > 0 then
+      // AnsiUpperCase folds umlauts (a-umlaut -> A-umlaut, ...) the same
+      // way the GPU path does, so CPU and GPU results stay comparable.
+      if Pos(AnsiUpperCase(S), AnsiUpperCase(FBaseList[I])) > 0 then
       begin
         SetLength(CpuHits, Length(CpuHits) + 1);
         CpuHits[High(CpuHits)] := I;

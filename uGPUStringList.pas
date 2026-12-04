@@ -1,10 +1,13 @@
 {*******************************************************************************
-  uGPUStringList.pas v1.0
+  uGPUStringList.pas v1.1 (full UTF-8 packing - lossless Unicode)
 
   Framework-independent GPU-accelerated TStringList drop-in replacement.
   Uses headless OpenGL 4.3 Compute Shaders (WGL 1x1 dummy window) for
   parallel substring search and exact deterministic IndexOf across
   arbitrary-length strings in VRAM.
+  All text is packed as UTF-8 bytes: umlauts (aou + ss), EUR sign, accents,
+  Cyrillic and emoji survive losslessly - no '?' fallback; the compute
+  shader is unchanged (it always worked on raw bytes).
   Zero VCL/FMX dependencies.
 
   Author:  Lara Miriam Tamy Reschke / LaMitaOne
@@ -40,6 +43,7 @@ type
 
     FUploadedCount: Integer;
     FUploadedCaseSensitive: Boolean;
+    FGPUOverflow: Boolean;
 
     FLocCount: GLint;
     FLocMode: GLint;
@@ -50,8 +54,8 @@ type
     function  CompileComputeShader(const ASource: string): GLuint;
     function  EnsureGLReady: Boolean;
     procedure SyncToGPU(ACaseSensitive: Boolean);
-    class procedure PackSearchBytes(const AText: string; ACaseSensitive: Boolean;
-      out ABytes: TBytes; out ALen: Integer); static;
+    class procedure PackText(const S: string; ACaseSensitive: Boolean;
+      out Buf: TBytes; out ByteLen: Integer); static;
   protected
     procedure Changed; override;
   public
@@ -164,6 +168,7 @@ begin
   FGPUThreshold := 4096;
   FUploadedCount := -1;
   FUploadedCaseSensitive := False;
+  FGPUOverflow := False;
 end;
 
 destructor TGPUStringList.Destroy;
@@ -176,12 +181,14 @@ procedure TGPUStringList.Changed;
 begin
   inherited Changed;
   FGPUDirty := True;
+  FGPUOverflow := False;   // list changed -> re-evaluate the 1 GB guard
 end;
 
 procedure TGPUStringList.Clear;
 begin
   inherited Clear;
   FGPUDirty := True;
+  FGPUOverflow := False;
 end;
 
 procedure TGPUStringList.InitHeadlessGL;
@@ -309,23 +316,32 @@ begin
   Result := FGLInitialized;
 end;
 
-class procedure TGPUStringList.PackSearchBytes(const AText: string;
-  ACaseSensitive: Boolean; out ABytes: TBytes; out ALen: Integer);
+class procedure TGPUStringList.PackText(const S: string;
+  ACaseSensitive: Boolean; out Buf: TBytes; out ByteLen: Integer);
 var
-  I, L: Integer;
-  Ch: Integer;
+  PaddedLen: Integer;
 begin
-  L := Length(AText);
-  ALen := L;
-  SetLength(ABytes, L);
-  if L = 0 then Exit;
-  for I := 1 to L do
+  // Full UTF-8 packing: every Unicode code point (umlauts, EUR sign,
+  // accents, Cyrillic, emoji, ...) is encoded losslessly - no '?' fallback.
+  // Case-insensitive queries fold via AnsiUpperCase, which maps 'a-umlaut'
+  // -> 'A-umlaut', 'o-umlaut' -> 'O-umlaut', 'u-umlaut' -> 'U-umlaut',
+  // 'e-acute' -> 'E-acute', so those match case-insensitively too.
+  if ACaseSensitive then
+    Buf := TEncoding.UTF8.GetBytes(S)
+  else
+    Buf := TEncoding.UTF8.GetBytes(AnsiUpperCase(S));
+  ByteLen := Length(Buf);
+  // Pad trailing bytes up to the next 4-byte boundary with 0 so the packed
+  // uint words uploaded to the SSBO are fully defined.
+  PaddedLen := ((ByteLen + 3) div 4) * 4;
+  if PaddedLen = 0 then PaddedLen := 4;
+  if PaddedLen > ByteLen then
   begin
-    Ch := Ord(AText[I]);
-    if Ch > 255 then Ch := Ord('?');
-    if (not ACaseSensitive) and (Ch >= Ord('a')) and (Ch <= Ord('z')) then
-      Dec(Ch, 32);
-    ABytes[I - 1] := Byte(Ch);
+    SetLength(Buf, PaddedLen);
+    if ByteLen > 0 then
+      FillChar(Buf[ByteLen], PaddedLen - ByteLen, 0)
+    else
+      FillChar(Buf[0], PaddedLen, 0);
   end;
 end;
 
@@ -333,65 +349,69 @@ procedure TGPUStringList.SyncToGPU(ACaseSensitive: Boolean);
 var
   DescBytes: TBytes;
   CharBytes: TBytes;
-  I, J, Len, TotalBytes, P, Ch: Integer;
-  S: string;
+  Src: TBytes;
+  I, Len, P, SrcLen: Integer;
+  TotalBytes: Int64;
   T0: TStopwatch;
   OffLen: UInt64;
 begin
   T0 := TStopwatch.StartNew;
 
-  // First pass: compute total 4-byte-aligned byte size (no UpperCase allocs).
+  // First pass: compute exact UTF-8 byte lengths (case-folded when needed),
+  // each rounded up to the next 4-byte boundary.
   TotalBytes := 0;
   for I := 0 to Count - 1 do
   begin
-    Len := Length(Strings[I]);
+    if ACaseSensitive then
+      Len := TEncoding.UTF8.GetByteCount(Strings[I])
+    else
+      Len := TEncoding.UTF8.GetByteCount(AnsiUpperCase(Strings[I]));
     Inc(TotalBytes, ((Len + 3) div 4) * 4);
   end;
   if TotalBytes = 0 then TotalBytes := 4;
 
-  SetLength(CharBytes, TotalBytes);
-  FillChar(CharBytes[0], TotalBytes, 0);
+  // 1 GB SSBO guard: if the packed character buffer would exceed 1 GB, mark
+  // overflow and bail out; IndexOf/FindAll then fall back to the CPU scan,
+  // so huge multi-GB files never overflow 32-bit buffer-size limits.
+  if Int64(TotalBytes) > 1073741824 then
+  begin
+    FGPUOverflow := True;
+    FUploadedCount := -1;
+    Exit;
+  end;
+
+  SetLength(CharBytes, Integer(TotalBytes));
+  FillChar(CharBytes[0], Integer(TotalBytes), 0);
 
   SetLength(DescBytes, Count * SizeOf(UInt64));
 
   P := 0;
   for I := 0 to Count - 1 do
   begin
-    S := Strings[I];
-    Len := Length(S);
-    // Inline ASCII-uppercase while writing bytes — zero allocation per line.
+    // Second pass: full UTF-8 packing - umlauts, EUR sign, accents,
+    // Cyrillic and emoji all survive losslessly; case-insensitive mode
+    // folds via AnsiUpperCase (a-umlaut -> A-umlaut, ...) so those match
+    // case-insensitively too.
     if ACaseSensitive then
-    begin
-      for J := 1 to Len do
-      begin
-        Ch := Ord(S[J]);
-        if Ch > 255 then Ch := Ord('?');
-        CharBytes[P + J - 1] := Byte(Ch);
-      end;
-    end
+      Src := TEncoding.UTF8.GetBytes(Strings[I])
     else
-    begin
-      for J := 1 to Len do
-      begin
-        Ch := Ord(S[J]);
-        if Ch > 255 then
-          Ch := Ord('?')
-        else if (Ch >= Ord('a')) and (Ch <= Ord('z')) then
-          Dec(Ch, 32);
-        CharBytes[P + J - 1] := Byte(Ch);
-      end;
-    end;
-    // Descriptor: low 32 = byte offset, high 32 = byte length
-    OffLen := (UInt64(P) and $FFFFFFFF) or (UInt64(Len) shl 32);
+      Src := TEncoding.UTF8.GetBytes(AnsiUpperCase(Strings[I]));
+    SrcLen := Length(Src);
+    if SrcLen > 0 then
+      // System.Move on purpose: a bare Move would collide with
+      // TStringList.Move.
+      System.Move(Src[0], CharBytes[P], SrcLen);
+    // Descriptor: low 32 = byte offset, high 32 = byte length (unpadded)
+    OffLen := (UInt64(P) and $FFFFFFFF) or (UInt64(SrcLen) shl 32);
     PUInt64(@DescBytes[I * SizeOf(UInt64)])^ := OffLen;
-    Inc(P, ((Len + 3) div 4) * 4);
+    Inc(P, ((SrcLen + 3) div 4) * 4);
   end;
 
   wglMakeCurrent(FDC, FRC);
 
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FCharSSBO);
-  glBufferData(GL_SHADER_STORAGE_BUFFER, TotalBytes, Pointer(CharBytes),
-    GL_STATIC_DRAW);
+  glBufferData(GL_SHADER_STORAGE_BUFFER, Integer(TotalBytes),
+    Pointer(CharBytes), GL_STATIC_DRAW);
 
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, FDescSSBO);
   glBufferData(GL_SHADER_STORAGE_BUFFER, Count * SizeOf(UInt64),
@@ -417,7 +437,8 @@ var
   SearchUploadBytes: Integer;
 begin
   Result := -1;
-  if (Count < FGPUThreshold) or ((not FGPUReady) and (not EnsureGLReady)) then
+  if (Count < FGPUThreshold) or FGPUOverflow
+    or ((not FGPUReady) and (not EnsureGLReady)) then
   begin
     Result := inherited IndexOf(S);
     Exit;
@@ -433,8 +454,9 @@ begin
     Exit;
   end;
 
-  // Upload the search bytes into binding 3 — supports ANY string length.
-  PackSearchBytes(S, CaseSens, SearchBytes, SLen);
+  // Upload the UTF-8 search bytes into binding 3 - supports ANY string
+  // length and any Unicode content (bytes, not UTF-16 code units).
+  PackText(S, CaseSens, SearchBytes, SLen);
   SearchUploadBytes := ((SLen + 3) div 4) * 4;
   if SearchUploadBytes = 0 then SearchUploadBytes := 4;
 
@@ -495,7 +517,9 @@ begin
     end
     else
     begin
-      if SameText(Strings[Best], S) then
+      // Fold with the same AnsiUpperCase the GPU packing used, so a
+      // correctly found umlaut match is never spuriously rejected.
+      if AnsiUpperCase(Strings[Best]) = AnsiUpperCase(S) then
         Result := Best
       else
         Result := inherited IndexOf(S);
@@ -522,7 +546,8 @@ begin
   Result := nil;
   if (ASubStr = '') or (Count = 0) then Exit;
 
-  if (Count < FGPUThreshold) or ((not FGPUReady) and (not EnsureGLReady)) then
+  if (Count < FGPUThreshold) or FGPUOverflow
+    or ((not FGPUReady) and (not EnsureGLReady)) then
   begin
     var Res: TArray<Integer> := nil;
     for I := 0 to Count - 1 do
@@ -538,7 +563,9 @@ begin
       end
       else
       begin
-        if Pos(UpperCase(ASubStr), UpperCase(Strings[I])) > 0 then
+        // AnsiUpperCase: Unicode-aware folding (a-umlaut -> A-umlaut ...),
+        // consistent with what the GPU path does.
+        if Pos(AnsiUpperCase(ASubStr), AnsiUpperCase(Strings[I])) > 0 then
         begin
           if Length(Res) >= AMaxResults then Break;
           SetLength(Res, Length(Res) + 1);
@@ -553,7 +580,7 @@ begin
   if FGPUDirty or (FUploadedCaseSensitive <> ACaseSensitive) then
     SyncToGPU(ACaseSensitive);
 
-  PackSearchBytes(ASubStr, ACaseSensitive, SearchBytes, SLen);
+  PackText(ASubStr, ACaseSensitive, SearchBytes, SLen);
   SearchUploadBytes := ((SLen + 3) div 4) * 4;
   if SearchUploadBytes = 0 then SearchUploadBytes := 4;
 
@@ -606,6 +633,11 @@ begin
   glUseProgram(0);
 
   FLastGpuTimeMs := T0.Elapsed.TotalMilliseconds;
+
+  // Deterministic sorted results: GPU atomicAdd slots are filled in
+  // arbitrary invocation order, so sort ascending - exactly like a CPU
+  // scan would return them.
+  TArray.Sort<Integer>(Result);
 end;
 
 function TGPUStringList.ContainsSubStr(const ASubStr: string;
